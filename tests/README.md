@@ -52,3 +52,13 @@ as with ordinary UDP loss; subsequent periodic updates continue normally.
 The patch is intended to avoid IP fragmentation of Usteer updates on the
 intended LAN interfaces. It does not establish a fix for unrelated radio
 or client connectivity problems.
+
+## IPv4 hybrid transport
+
+The `remote-socket` executable also checks the ordering of 32-bit host IDs,
+the original broadcast default, discovery without client data, recognition
+of legacy broadcasts with nodes, expiry, address changes, bounded peer
+capacity, subnet changes, local mode and IPv6. It drives the UDP send path
+with a synthetic clock and mocked interface addresses. A two-chunk update
+to two destinations verifies that delivery to the second continues if the
+first fails. These checks do not require root or a running AP.

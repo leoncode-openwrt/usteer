@@ -40,13 +40,31 @@ static uint32_t local_id;
 static struct uloop_fd remote_fd = { .fd = -1 };
 static struct uloop_timeout remote_timer;
 static struct uloop_timeout reload_timer;
+static struct uloop_timeout discovery_timer;
 
 static struct blob_buf buf;
 static uint32_t msg_seq;
 
+#define DISCOVERY_MAGIC 0x55535431 /* "UST1", invalid legacy blob length */
+#define DISCOVERY_INTERVAL 5000
+#define PEER_LIFETIME (3 * DISCOVERY_INTERVAL)
+
+struct discovery {
+	uint32_t magic;
+	uint32_t id;
+};
+
+struct peer {
+	in_addr_t addr;
+	uint32_t id;
+	uint64_t expires;
+};
+
 struct interface {
 	struct vlist_node node;
 	int ifindex;
+	in_addr_t local, mask;
+	struct peer peers[32];
 };
 
 static void
@@ -77,6 +95,7 @@ interface_name(struct interface *iface)
 static void
 interface_check(struct interface *iface)
 {
+	memset(iface->peers, 0, sizeof(iface->peers));
 	iface->ifindex = if_nametoindex(interface_name(iface));
 	uloop_timeout_set(&reload_timer, 1);
 }
@@ -310,29 +329,107 @@ interface_add_node(struct usteer_remote_host *host, struct blob_attr *data)
 		interface_add_station(node, cur);
 }
 
+static bool hybrid_enabled(void)
+{
+	return config.hybrid_ipv4 && !config.ipv6 && !config.local_mode;
+}
+
+/* Restrict destinations to the configured interface's primary IPv4 LAN.
+ * Forget the entire set on a link/address change, including DHCP renumbering. */
+static bool interface_refresh_lan(struct interface *iface)
+{
+	struct ifreq ifr = {};
+	in_addr_t local = 0, mask = 0;
+
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", interface_name(iface));
+	if (iface->ifindex && !ioctl(remote_fd.fd, SIOCGIFINDEX, &ifr) &&
+	    ifr.ifr_ifindex == iface->ifindex &&
+	    !ioctl(remote_fd.fd, SIOCGIFADDR, &ifr)) {
+		local = ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr;
+		if (!ioctl(remote_fd.fd, SIOCGIFNETMASK, &ifr))
+			mask = ((struct sockaddr_in *)&ifr.ifr_netmask)->sin_addr.s_addr;
+	}
+
+	if (iface->local != local || iface->mask != mask) {
+		memset(iface->peers, 0, sizeof(iface->peers));
+		iface->local = local;
+		iface->mask = mask;
+	}
+	return local && mask;
+}
+
+static void interface_learn(struct interface *iface, in_addr_t addr, uint32_t id)
+{
+	struct peer *slot = NULL;
+	unsigned int i;
+
+	if (id == local_id || !addr || ntohl(addr) >= 0xe0000000 ||
+	    !interface_refresh_lan(iface) || addr == iface->local ||
+	    ((addr ^ iface->local) & iface->mask) ||
+	    !(addr & ~iface->mask) || (addr | iface->mask) == INADDR_BROADCAST)
+		return;
+
+	usteer_update_time();
+	for (i = 0; i < ARRAY_SIZE(iface->peers); i++) {
+		struct peer *p = &iface->peers[i];
+
+		if (p->expires <= current_time || p->id == id || p->addr == addr) {
+			p->expires = 0;
+			if (!slot)
+				slot = p;
+		}
+	}
+	if (slot)
+		*slot = (struct peer){ addr, id, current_time + PEER_LIFETIME };
+}
+
+/* A discovery never creates a remote host or refreshes any station. Only
+ * broadcasts can establish a destination, so unicasts cannot keep it alive. */
+static bool interface_parse_msg(struct interface *iface, struct apmsg *msg,
+				void *buf, int len, in_addr_t source)
+{
+	struct blob_attr *data = buf;
+	struct discovery hello;
+	struct apmsg_node node;
+	struct blob_attr *cur;
+	int rem;
+
+	if (config.local_mode || len < (int)sizeof(*data))
+		return false;
+
+	if (len == sizeof(hello)) {
+		memcpy(&hello, buf, sizeof(hello));
+		if (hybrid_enabled() && source && hello.magic == htonl(DISCOVERY_MAGIC))
+			interface_learn(iface, source, ntohl(hello.id));
+		return false;
+	}
+
+	if (blob_raw_len(data) < sizeof(*data) || blob_pad_len(data) != len ||
+	    !parse_apmsg(msg, data) || msg->id == local_id)
+		return false;
+
+	/* Learn unmodified peers from their regular broadcast updates. */
+	if (hybrid_enabled() && source) {
+		blob_for_each_attr(cur, msg->nodes, rem) {
+			if (!parse_apmsg_node(&node, cur))
+				continue;
+			interface_learn(iface, source, msg->id);
+			break;
+		}
+	}
+	return true;
+}
+
 static void
-interface_recv_msg(struct interface *iface, char *addr_str, void *buf, int len)
+interface_recv_msg(struct interface *iface, char *addr_str, void *buf, int len,
+		   in_addr_t source)
 {
 	struct usteer_remote_host *host;
-	struct blob_attr *data = buf;
 	struct apmsg msg;
 	struct blob_attr *cur;
 	int rem;
 
-	if (config.local_mode)
-		return;
-
-	if (blob_pad_len(data) != len) {
-		MSG(DEBUG, "Invalid message length (header: %d, real: %d)\n", blob_pad_len(data), len);
-		return;
-	}
-
-	if (!parse_apmsg(&msg, data)) {
-		MSG(DEBUG, "Missing fields in message\n");
-		return;
-	}
-
-	if (msg.id == local_id)
+	if (!interface_parse_msg(iface, &msg, buf, len, source))
 		return;
 
 	MSG(NETWORK, "Received message on %s (id=%08x->%08x seq=%d len=%d)\n",
@@ -384,6 +481,7 @@ interface_recv_v4(struct uloop_fd *u, unsigned int events)
 		struct in_pktinfo *pkti = NULL;
 		struct interface *iface;
 
+		msg.msg_controllen = sizeof(cmsg_buf);
 		len = recvmsg(u->fd, &msg, 0);
 		if (len < 0) {
 			switch (errno) {
@@ -418,7 +516,10 @@ interface_recv_v4(struct uloop_fd *u, unsigned int events)
 
 		inet_ntop(AF_INET, &sin.sin_addr, addr_str, sizeof(addr_str));
 
-		interface_recv_msg(iface, addr_str, buf, len);
+		if (!(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+			interface_recv_msg(iface, addr_str, buf, len,
+				pkti->ipi_addr.s_addr == INADDR_BROADCAST &&
+				sin.sin_port == htons(APMGR_PORT) ? sin.sin_addr.s_addr : 0);
 	} while (1);
 }
 
@@ -485,11 +586,11 @@ static void interface_recv_v6(struct uloop_fd *u, unsigned int events){
 			continue;
 		}
 
-		interface_recv_msg(iface, addr_str, buf, len);
+		interface_recv_msg(iface, addr_str, buf, len, 0);
 	} while (1);
 }
 
-static int interface_send_msg_v4(struct interface *iface, struct blob_attr *data)
+static int interface_send_v4(struct interface *iface, in_addr_t dest, void *data, size_t len)
 {
 	static size_t cmsg_data[( CMSG_SPACE(sizeof(struct in_pktinfo)) / sizeof(size_t)) + 1];
 	static struct sockaddr_in a;
@@ -507,7 +608,7 @@ static int interface_send_msg_v4(struct interface *iface, struct blob_attr *data
 
 	a.sin_family = AF_INET;
 	a.sin_port = htons(APMGR_PORT);
-	a.sin_addr.s_addr = ~0;
+	a.sin_addr.s_addr = dest;
 
 	memset(cmsg_data, 0, sizeof(cmsg_data));
 	cmsg = CMSG_FIRSTHDR(&m);
@@ -519,7 +620,7 @@ static int interface_send_msg_v4(struct interface *iface, struct blob_attr *data
 	pkti->ipi_ifindex = iface->ifindex;
 
 	iov.iov_base = data;
-	iov.iov_len = blob_pad_len(data);
+	iov.iov_len = len;
 
 	if (sendmsg(remote_fd.fd, &m, 0) < 0)
 		return -errno;
@@ -541,26 +642,76 @@ static int interface_send_msg_v6(struct interface *iface, struct blob_attr *data
 	return 0;
 }
 
+static void interface_announce(struct interface *iface)
+{
+	struct discovery hello = { htonl(DISCOVERY_MAGIC), htonl(local_id) };
+	int ret;
+
+	if (!hybrid_enabled() || !remote_fd.registered || !interface_refresh_lan(iface))
+		return;
+
+	ret = interface_send_v4(iface, INADDR_BROADCAST, &hello, sizeof(hello));
+	if (ret)
+		MSG(FATAL, "Cannot announce on %s: %s\n", interface_name(iface), strerror(-ret));
+}
+
+static void discovery_tick(struct uloop_timeout *t)
+{
+	struct interface *iface;
+
+	if (!hybrid_enabled())
+		return;
+	vlist_for_each_element(&interfaces, iface, node)
+		interface_announce(iface);
+	uloop_timeout_set(t, DISCOVERY_INTERVAL);
+}
+
+struct update_context {
+	struct interface *iface;
+	int error;
+};
+
 static int interface_emit_msg(struct blob_attr *data, void *priv)
 {
-	struct interface *iface = priv;
+	struct update_context *ctx = priv;
+	struct interface *iface = ctx->iface;
+	unsigned int i;
+	int ret;
 
-	if (config.ipv6) {
+	if (config.ipv6)
 		return interface_send_msg_v6(iface, data);
-	} else {
-		return interface_send_msg_v4(iface, data);
+	if (!hybrid_enabled())
+		return interface_send_v4(iface, INADDR_BROADCAST, data, blob_pad_len(data));
+
+	/* A single send error must not suppress later chunks for other peers. */
+	for (i = 0; i < ARRAY_SIZE(iface->peers); i++) {
+		struct peer *p = &iface->peers[i];
+
+		if (p->expires <= current_time)
+			continue;
+		ret = interface_send_v4(iface, p->addr, data, blob_pad_len(data));
+		if (ret && !ctx->error)
+			ctx->error = ret;
 	}
+	return 0;
 }
 
 static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 {
+	struct update_context ctx = { .iface = iface };
 	struct ifreq ifr = {};
 	size_t limit;
 	int ret;
 
 	/* Node notifications can arrive before the remote socket is ready. */
-	if (!remote_fd.registered)
+	if (!remote_fd.registered || config.local_mode)
 		return;
+
+	if (hybrid_enabled()) {
+		if (!interface_refresh_lan(iface))
+			return;
+		usteer_update_time();
+	}
 
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", interface_name(iface));
 	if (ioctl(remote_fd.fd, SIOCGIFMTU, &ifr) < 0) {
@@ -569,7 +720,9 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 	}
 	limit = usteer_message_payload_limit(ifr.ifr_mtu > 0 ? ifr.ifr_mtu : 0,
 					    config.ipv6);
-	ret = usteer_message_send(data, limit, interface_emit_msg, iface);
+	ret = usteer_message_send(data, limit, interface_emit_msg, &ctx);
+	if (!ret)
+		ret = ctx.error;
 	if (ret)
 		MSG(FATAL, "Cannot send remote update on %s (payload limit %zu): %s\n",
 		    interface_name(iface), limit, strerror(-ret));
@@ -775,6 +928,12 @@ static int usteer_create_v6_socket() {
 }
 
 static void usteer_reload_timer(struct uloop_timeout *t) {
+	struct interface *iface;
+
+	uloop_timeout_cancel(&discovery_timer);
+	vlist_for_each_element(&interfaces, iface, node)
+		memset(iface->peers, 0, sizeof(iface->peers));
+
 	/* Remove uloop descriptor */
 	if (remote_fd.fd >= 0) {
 		uloop_fd_delete(&remote_fd);
@@ -793,6 +952,10 @@ static void usteer_reload_timer(struct uloop_timeout *t) {
 		return;
 
 	uloop_fd_add(&remote_fd, ULOOP_READ);
+	if (hybrid_enabled() && remote_fd.registered) {
+		discovery_timer.cb = discovery_tick;
+		discovery_tick(&discovery_timer);
+	}
 }
 
 int usteer_interface_init(void)
@@ -801,6 +964,7 @@ int usteer_interface_init(void)
 		return -1;
 
 	reload_timer.cb = usteer_reload_timer;
+	uloop_timeout_cancel(&reload_timer);
 	reload_timer.cb(&reload_timer);
 
 	remote_timer.cb = usteer_send_update_timer;
