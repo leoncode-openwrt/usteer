@@ -58,10 +58,27 @@ static ssize_t mock_sendto(int fd, const void *data, size_t len, int flags,
 	return -1;
 }
 
+static void test_host_order(void)
+{
+	static const uintptr_t ids[] = {
+		0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff,
+	};
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(ids); i++)
+		for (j = 0; j < ARRAY_SIZE(ids); j++) {
+			int cmp = remote_host_cmp((void *)ids[i], (void *)ids[j], NULL);
+
+			assert((cmp > 0) == (i < j));
+			assert((cmp < 0) == (i > j));
+		}
+}
+
 int main(void)
 {
 	struct interface iface = {};
 
+	test_host_order();
 	iface.node.avl.key = "test0";
 	blob_buf_init(&buf, 0);
 	blob_put_int32(&buf, APMSG_ID, 1);
