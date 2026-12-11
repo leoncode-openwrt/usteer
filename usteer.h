@@ -156,6 +156,7 @@ struct usteer_config {
 	uint32_t debug_level;
 
 	bool ipv6;
+	bool hybrid_ipv4;
 	bool local_mode;
 
 	uint32_t sta_block_timeout;

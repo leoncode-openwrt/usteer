@@ -13,6 +13,9 @@ config usteer
 	# Use IPv6 for remote exchange
 	option 'ipv6' '0'
 
+	# IPv4 only: broadcast discovery, unicast updates on a trusted LAN
+	#option hybrid_ipv4 '0'
+
 	# Minimum level of logged messages
 	# 0 = fatal
 	# 1 = info

@@ -13,3 +13,37 @@ commit, not selected from a moving branch during a release build.
 [LeonCode packages](https://github.com/leoncode-openwrt/packages) builds the
 ARM64 and MIPS package variants with each supported OpenWrt release SDK.
 Publishing a package never installs it on a device or changes steering settings.
+
+## Experimental IPv4 hybrid transport
+
+Enable `option hybrid_ipv4 '1'` only on a trusted IPv4 LAN. The default is
+off. The daemon accepts the same boolean through ubus. The release packaging
+repository has its own init script and source pin, which must be updated
+separately before deploying this option. IPv6 keeps its multicast transport.
+Local mode suppresses both announcements and updates.
+
+Every five seconds each participating interface broadcasts exactly eight
+bytes to 255.255.255.255 UDP 16720. The four ASCII bytes `UST1` identify the
+protocol version, followed by the sender's 32-bit host ID in network byte
+order. This cannot pass the legacy blob length check. No station or AP
+metadata is included. Only the source address of a limited broadcast from
+port 16720 is eligible. A valid legacy update containing a parseable node
+also counts, so peers can be upgraded individually. Old senders continue
+to broadcast until upgraded. Legacy peers must announce more often than
+once every 15 seconds.
+
+Discovery tracks up to 32 distinct peers on the primary IPv4 subnet of
+each configured interface. An entry expires after 15 seconds without a
+broadcast. A changed address or host ID replaces the previous mapping.
+There is no authentication. Restrict the transport to trusted interfaces.
+The sender does not learn from unicast traffic or fall back to broadcasting
+state when peers are missing. Blocking discovery on the wired link will
+therefore interrupt updates after expiry.
+
+Status and station messages use the existing format and MTU limits. Each
+chunk is sent once per known destination. This multiplies sender traffic
+by the number of peers but reduces broadcast replication onto bridged
+wireless interfaces. A wired backhaul and learned bridge forwarding entries
+are assumed. Wireless backhaul and unknown unicast flooding can change
+the outcome. Set the option to zero and reload the service to return to
+broadcast transport.
