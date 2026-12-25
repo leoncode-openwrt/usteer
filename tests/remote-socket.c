@@ -205,6 +205,48 @@ static void test_hybrid(struct interface *iface)
 	assert(sends == before && errors == 1);
 }
 
+static void test_partial_update(void)
+{
+	struct interface iface = { .ifindex = 7 };
+	void *nodes, *node;
+
+	iface.node.avl.key = "test0";
+	remote_fd.fd = 0;
+	local_id = 1;
+	lan = 0xc0000201;
+	fail_mtu = false;
+	config.ipv6 = false;
+	config.local_mode = false;
+	config.hybrid_ipv4 = true;
+	hello(&iface, lan + 1, 101);
+	hello(&iface, lan + 2, 102);
+
+	blob_buf_init(&buf, 0);
+	blob_put_int32(&buf, APMSG_ID, local_id);
+	blob_put_int32(&buf, APMSG_SEQ, 3);
+	nodes = blob_nest_start(&buf, APMSG_NODES);
+	node = blob_nest_start(&buf, 0);
+	blob_put(&buf, APMSG_NODE_NODE_INFO, (char[1400]){}, 1400);
+	blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
+	blob_nest_end(&buf, node);
+	node = blob_nest_start(&buf, 0);
+	blob_put_string(&buf, APMSG_NODE_NAME, "test");
+	blob_put_string(&buf, APMSG_NODE_SSID, "test");
+	blob_put(&buf, APMSG_NODE_BSSID, "123456", 6);
+	blob_put_int32(&buf, APMSG_NODE_FREQ, 2412);
+	blob_put_int32(&buf, APMSG_NODE_N_ASSOC, 0);
+	blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
+	blob_nest_end(&buf, node);
+	blob_nest_end(&buf, nodes);
+
+	/* Report both the skipped node and a unicast failure, and keep sending. */
+	sends = errors = 0;
+	fail_dest = 2;
+	deliveries[2] = deliveries[3] = 0;
+	interface_send_msg(&iface, buf.head);
+	assert(errors == 2 && sends == 2 && deliveries[2] == 1 && deliveries[3] == 1);
+}
+
 static void test_host_order(void)
 {
 	static const uintptr_t ids[] = {
@@ -249,6 +291,7 @@ int main(void)
 	interface_send_msg(&iface, buf.head);
 	assert(mtu_queries == 3 && sends == 2 && errors == 1);
 	test_hybrid(&iface);
+	test_partial_update();
 	blob_buf_free(&buf);
 	puts("remote-socket: all tests passed");
 	return 0;

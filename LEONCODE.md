@@ -6,6 +6,11 @@ history:
 - `91a7369`: bound peer updates to MTU-safe UDP datagrams.
 - `9479697`: initialize the socket before sending the first update.
 
+The follow-ups from [openwrt/usteer#25](https://github.com/openwrt/usteer/pull/25)
+through `2296de0` keep sending on open descriptors after receive watch
+removal, pack consecutive nodes and skip unsplittable nodes. Hybrid mode
+reports skipped nodes separately from per-peer delivery failures.
+
 The matching message-size and IPv4/IPv6 socket regression tests are retained.
 Original author information remains intact. Source changes are pinned by full
 commit, not selected from a moving branch during a release build.

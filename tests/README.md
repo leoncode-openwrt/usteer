@@ -19,10 +19,12 @@ The test uses the unchanged parser from `parse.c`. It checks byte-identical
 forwarding of small messages, limits exactly at and just below the message
 size, and 1,001 payload limits from 200 to 1,200 bytes with 300 stations
 across two nodes plus a third, empty node. Station records must not be lost
-or duplicated. Metadata, unknown node fields and the input buffer must be
-preserved. Further cases cover indivisible oversized metadata in the last
-node, oversized station records, small MTUs, host-only updates and send
-errors. Two tests send and receive messages through actual IPv4/IPv6
+or duplicated. Four equal nodes must fit in two datagrams at the exact
+two-node boundary and require four datagrams one byte below it.
+Metadata, unknown node fields and the input buffer must be
+preserved. Further cases cover indivisible oversized metadata in each
+node position, oversized station records, small MTUs, host-only updates
+and send errors. Two tests send and receive messages through actual IPv4/IPv6
 loopback UDP sockets. Only the IPv6 subtest is skipped if the address family
 or the loopback address is unavailable. Use `ctest -V` to see skip messages.
 
@@ -33,7 +35,10 @@ The initial periodic send is started only after socket initialization.
 
 ## Protocol and limitations
 
-Splitting uses only existing message fields. Each chunk contains the same
+Consecutive nodes share a datagram while they fit. A node too large for
+one datagram is split at station boundaries. Its last batch can share
+space with the next node. Splitting uses only existing message fields.
+Each chunk contains the same
 host metadata and sequence number as the logical update. The existing
 receiver does not use the sequence number to suppress duplicates and
 updates station records individually; missing stations are not deleted
@@ -44,9 +49,10 @@ support this, but do not replace a multi-AP deployment test.
 The UDP payload limit is at most 1,200 bytes and is reduced further for
 smaller local interface MTUs, accounting for IPv4/IPv6 and UDP headers.
 This is not general path-MTU discovery for tunnels or routed networks.
-The entire message is checked for splittability before sending any chunk.
-An indivisible oversized metadata block or station record produces
-`EMSGSIZE` and a logged send error, not truncation or an oversized fallback.
+Each node is checked before any part of it is sent. If its metadata or an
+individual station record cannot fit, that node is skipped and the sender
+logs the skipped count. If the host metadata or every node is too large,
+the sender reports `EMSGSIZE`. No record is truncated.
 A later socket send error can still leave a partially received update,
 as with ordinary UDP loss; subsequent periodic updates continue normally.
 
@@ -63,3 +69,6 @@ capacity, subnet changes, local mode and IPv6. It drives the UDP send path
 with a synthetic clock and mocked interface addresses. A two-chunk update
 to two destinations verifies that delivery to the second continues if the
 first fails. These checks do not require root or a running AP.
+A separate test combines an oversized node with a failed send to one
+peer. Both conditions must be reported and the other peer must still
+receive the remaining node.
