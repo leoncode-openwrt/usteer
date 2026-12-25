@@ -72,3 +72,14 @@ first fails. These checks do not require root or a running AP.
 A separate test combines an oversized node with a failed send to one
 peer. Both conditions must be reported and the other peer must still
 receive the remaining node.
+
+## Optional zstd transport
+
+Run `remote-socket` with and without `libzstd.so.1` in the runtime library
+path. The test prints which path it exercised. With the library present
+it checks a byte-for-byte round trip, eight identical unicast payloads
+including a failed destination, broadcast and IPv6 sends, unchanged
+discovery, receive support with transmit compression off, frame length
+checks and the 64 KiB decoded size boundary. A small MTU forces a return
+to independently parseable plain batches. With the library absent,
+all eight peers must receive the original two plain batches.

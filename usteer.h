@@ -157,6 +157,7 @@ struct usteer_config {
 
 	bool ipv6;
 	bool hybrid_ipv4;
+	bool remote_zstd;
 	bool local_mode;
 
 	uint32_t sta_block_timeout;

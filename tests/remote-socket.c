@@ -21,6 +21,9 @@ struct usteer_config config;
 uint64_t current_time;
 static unsigned int mtu_queries, sends, errors;
 static bool fail_mtu;
+static unsigned char expected_frame[USTEER_REMOTE_MAX_PAYLOAD];
+static size_t expected_size;
+static unsigned int mtu = 1500;
 static unsigned int announcements, deliveries[256], ipv6_sends;
 static unsigned int fail_dest, lan = 0xc0000201;
 
@@ -50,7 +53,7 @@ static int mock_ioctl(int fd, unsigned long request, ...)
 			errno = ENODEV;
 			return -1;
 		}
-		ifr->ifr_mtu = 1500;
+		ifr->ifr_mtu = mtu;
 		break;
 	case SIOCGIFINDEX:
 		ifr->ifr_ifindex = 7;
@@ -65,6 +68,21 @@ static int mock_ioctl(int fd, unsigned long request, ...)
 		assert(0);
 	}
 	return 0;
+}
+
+static void check_payload(const void *payload, size_t len)
+{
+	struct apmsg msg;
+
+	assert(len <= usteer_message_payload_limit(mtu, config.ipv6));
+	if (expected_size) {
+		assert(len == expected_size);
+		assert(!memcmp(payload, expected_frame, len));
+	} else {
+		assert(len >= sizeof(struct blob_attr));
+		assert(blob_pad_len((struct blob_attr *)payload) == len);
+		assert(parse_apmsg(&msg, (struct blob_attr *)payload));
+	}
 }
 
 static ssize_t mock_sendmsg(int fd, const struct msghdr *msg, int flags)
@@ -87,10 +105,8 @@ static ssize_t mock_sendmsg(int fd, const struct msghdr *msg, int flags)
 			assert(ntohl(d->id) == local_id);
 			announcements++;
 		} else {
-			struct apmsg msg;
-
 			assert((addr >> 8) == (lan >> 8) && addr != lan);
-			assert(iov->iov_len <= 1200 && parse_apmsg(&msg, iov->iov_base));
+			check_payload(iov->iov_base, iov->iov_len);
 			deliveries[addr & 255]++;
 			if ((addr & 255) == fail_dest) {
 				errno = ENETUNREACH;
@@ -99,6 +115,7 @@ static ssize_t mock_sendmsg(int fd, const struct msghdr *msg, int flags)
 		}
 	} else {
 		assert(addr == INADDR_BROADCAST);
+		check_payload(iov->iov_base, iov->iov_len);
 	}
 	return iov->iov_len;
 }
@@ -107,6 +124,7 @@ static ssize_t mock_sendto(int fd, const void *data, size_t len, int flags,
 			   const struct sockaddr *addr, socklen_t addrlen)
 {
 	assert(config.ipv6 && addr->sa_family == AF_INET6);
+	check_payload(data, len);
 	ipv6_sends++;
 	return len;
 }
@@ -119,11 +137,43 @@ static void hello(struct interface *iface, uint32_t addr, uint32_t id)
 	assert(!interface_parse_msg(iface, &msg, &d, sizeof(d), htonl(addr)));
 }
 
+static void make_update(void)
+{
+	void *nodes, *node, *stations;
+	unsigned int i;
+
+	blob_buf_init(&buf, 0);
+	blob_put_int32(&buf, APMSG_ID, 3);
+	blob_put_int32(&buf, APMSG_SEQ, 2);
+	nodes = blob_nest_start(&buf, APMSG_NODES);
+	node = blob_nest_start(&buf, 0);
+	blob_put_string(&buf, APMSG_NODE_NAME, "test");
+	blob_put_string(&buf, APMSG_NODE_SSID, "test");
+	blob_put(&buf, APMSG_NODE_BSSID, "123456", 6);
+	blob_put_int32(&buf, APMSG_NODE_FREQ, 2412);
+	blob_put_int32(&buf, APMSG_NODE_N_ASSOC, 36);
+	stations = blob_nest_start(&buf, APMSG_NODE_STATIONS);
+	for (i = 0; i < 36; i++) {
+		uint8_t addr[6] = { 2, 0, 0, 0, 0, i };
+		void *station = blob_nest_start(&buf, 0);
+
+		blob_put(&buf, APMSG_STA_ADDR, addr, sizeof(addr));
+		blob_put_int32(&buf, APMSG_STA_SIGNAL, -40 - i);
+		blob_put_int32(&buf, APMSG_STA_TIMEOUT, 1000);
+		blob_put_int32(&buf, APMSG_STA_SEEN, i * 17);
+		blob_put_int32(&buf, APMSG_STA_LAST_CONNECTED, i * 23);
+		blob_put_int8(&buf, APMSG_STA_CONNECTED, 0);
+		blob_nest_end(&buf, station);
+	}
+	blob_nest_end(&buf, stations);
+	blob_nest_end(&buf, node);
+	blob_nest_end(&buf, nodes);
+}
+
 static void test_hybrid(struct interface *iface)
 {
 	struct discovery bad = { htonl(DISCOVERY_MAGIC + 1), htonl(9) };
 	struct apmsg msg;
-	void *nodes, *node, *stations;
 	unsigned int i, before;
 
 	local_id = 1;
@@ -150,22 +200,7 @@ static void test_hybrid(struct interface *iface)
 	assert(sends == 1);
 
 	/* A legacy broadcast with a node is eligible. A unicast is not. */
-	blob_buf_init(&buf, 0);
-	blob_put_int32(&buf, APMSG_ID, 3);
-	blob_put_int32(&buf, APMSG_SEQ, 2);
-	nodes = blob_nest_start(&buf, APMSG_NODES);
-	node = blob_nest_start(&buf, 0);
-	blob_put_string(&buf, APMSG_NODE_NAME, "test");
-	blob_put_string(&buf, APMSG_NODE_SSID, "test");
-	blob_put(&buf, APMSG_NODE_BSSID, "123456", 6);
-	blob_put_int32(&buf, APMSG_NODE_FREQ, 2412);
-	blob_put_int32(&buf, APMSG_NODE_N_ASSOC, 40);
-	stations = blob_nest_start(&buf, APMSG_NODE_STATIONS);
-	for (i = 0; i < 40; i++)
-		blob_put(&buf, 0, (char[48]){}, 48);
-	blob_nest_end(&buf, stations);
-	blob_nest_end(&buf, node);
-	blob_nest_end(&buf, nodes);
+	make_update();
 	assert(interface_parse_msg(iface, &msg, buf.head, blob_pad_len(buf.head), 0));
 	interface_send_msg(iface, buf.head);
 	assert(sends == 1);
@@ -247,6 +282,92 @@ static void test_partial_update(void)
 	assert(errors == 2 && sends == 2 && deliveries[2] == 1 && deliveries[3] == 1);
 }
 
+static void test_zstd_limit(void)
+{
+	static unsigned char raw[APMGR_BUFLEN + 1];
+	unsigned char frame[USTEER_REMOTE_MAX_PAYLOAD];
+	void *data = frame;
+	size_t len;
+
+	len = usteer_zstd_encode(raw, APMGR_BUFLEN, frame, sizeof(frame));
+	assert(len);
+	assert(usteer_zstd_decode(&data, len) == APMGR_BUFLEN);
+	assert(!memcmp(data, raw, APMGR_BUFLEN));
+	assert(!usteer_zstd_encode(raw, sizeof(raw), frame, sizeof(frame)));
+}
+
+static void test_zstd(void)
+{
+	struct interface iface = { .ifindex = 7 };
+	struct apmsg msg;
+	unsigned char scratch[USTEER_REMOTE_MAX_PAYLOAD + 1] = {};
+	size_t raw;
+	void *decoded;
+	unsigned int i;
+
+	iface.node.avl.key = "test0";
+	config = (struct usteer_config){ .hybrid_ipv4 = true, .remote_zstd = true };
+	remote_fd.fd = 0;
+	local_id = 1;
+	fail_dest = 0;
+	sends = announcements = errors = ipv6_sends = 0;
+	make_update();
+	raw = blob_pad_len(buf.head);
+	assert(raw > USTEER_REMOTE_MAX_PAYLOAD);
+	for (i = 1; i <= 8; i++)
+		hello(&iface, lan + i, 100 + i);
+
+	interface_announce(&iface);
+	assert(announcements == 1 && sends == 1);
+	expected_size = usteer_zstd_encode(buf.head, raw, expected_frame, sizeof(expected_frame));
+	if (!usteer_zstd_available()) {
+		assert(!expected_size);
+		interface_send_msg(&iface, buf.head);
+		assert(sends == 17 && !errors);
+		puts("remote-socket: libzstd unavailable, verified plain fallback");
+		return;
+	}
+
+	assert(expected_size && expected_size < sizeof(expected_frame));
+	fail_dest = 2;
+	interface_send_msg(&iface, buf.head);
+	assert(sends == 9 && errors == 1);
+	fail_dest = 0;
+	config.hybrid_ipv4 = false;
+	interface_send_msg(&iface, buf.head);
+	assert(sends == 10);
+	config.ipv6 = true;
+	interface_send_msg(&iface, buf.head);
+	assert(ipv6_sends == 1);
+
+	/* An upgraded receiver can decode before its own sender is enabled. */
+	config.remote_zstd = false;
+	decoded = expected_frame;
+	assert(usteer_zstd_decode(&decoded, expected_size) == (int)raw);
+	assert(!memcmp(decoded, buf.head, raw));
+	assert(interface_parse_msg(&iface, &msg, expected_frame, expected_size, 0));
+	assert(msg.id == 3 && msg.seq == 2);
+	assert(!interface_parse_msg(&iface, &msg, expected_frame, expected_size - 1, 0));
+	assert(!interface_parse_msg(&iface, &msg, expected_frame, expected_size + 1, 0));
+	assert(!usteer_zstd_encode(buf.head, raw, scratch, expected_size - 1));
+	memcpy(scratch, expected_frame, expected_size);
+	assert(!interface_parse_msg(&iface, &msg, scratch, sizeof(scratch), 0));
+	test_zstd_limit();
+	assert(!usteer_zstd_encode("tiny", 4, scratch, sizeof(expected_frame)));
+
+	/* If a whole frame cannot fit, use independently parseable batches. */
+	config.ipv6 = false;
+	config.remote_zstd = true;
+	sends = 0;
+	mtu = 228;
+	assert(expected_size > usteer_message_payload_limit(mtu, false));
+	expected_size = 0;
+	interface_send_msg(&iface, buf.head);
+	assert(sends > 1 && errors == 1);
+	mtu = 1500;
+	puts("remote-socket: zstd round trip and fan-out passed");
+}
+
 static void test_host_order(void)
 {
 	static const uintptr_t ids[] = {
@@ -292,6 +413,7 @@ int main(void)
 	assert(mtu_queries == 3 && sends == 2 && errors == 1);
 	test_hybrid(&iface);
 	test_partial_update();
+	test_zstd();
 	blob_buf_free(&buf);
 	puts("remote-socket: all tests passed");
 	return 0;

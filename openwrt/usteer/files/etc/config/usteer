@@ -16,6 +16,10 @@ config usteer
 	# IPv4 only: broadcast discovery, unicast updates on a trusted LAN
 	#option hybrid_ipv4 '0'
 
+	# Send zstd level 1 only after every peer can decode it (none or zstd).
+	# Reception works with libzstd even when sending is set to none.
+	#option remote_compression 'none'
+
 	# Minimum level of logged messages
 	# 0 = fatal
 	# 1 = info

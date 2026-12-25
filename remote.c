@@ -34,6 +34,7 @@
 #include "usteer.h"
 #include "remote.h"
 #include "remote-message.h"
+#include "remote-zstd.h"
 #include "node.h"
 
 static uint32_t local_id;
@@ -388,7 +389,7 @@ static void interface_learn(struct interface *iface, in_addr_t addr, uint32_t id
 static bool interface_parse_msg(struct interface *iface, struct apmsg *msg,
 				void *buf, int len, in_addr_t source)
 {
-	struct blob_attr *data = buf;
+	struct blob_attr *data;
 	struct discovery hello;
 	struct apmsg_node node;
 	struct blob_attr *cur;
@@ -404,6 +405,11 @@ static bool interface_parse_msg(struct interface *iface, struct apmsg *msg,
 		return false;
 	}
 
+	/* Reception is independent of the local transmit setting. */
+	len = usteer_zstd_decode(&buf, len);
+	if (len < (int)sizeof(*data))
+		return false;
+	data = buf;
 	if (blob_raw_len(data) < sizeof(*data) || blob_pad_len(data) != len ||
 	    !parse_apmsg(msg, data) || msg->id == local_id)
 		return false;
@@ -628,7 +634,8 @@ static int interface_send_v4(struct interface *iface, in_addr_t dest, void *data
 }
 
 
-static int interface_send_msg_v6(struct interface *iface, struct blob_attr *data) {
+static int interface_send_msg_v6(struct interface *iface, void *data, size_t len)
+{
 	static struct sockaddr_in6 groupSock = {};
 
 	groupSock.sin6_family = AF_INET6;
@@ -637,7 +644,7 @@ static int interface_send_msg_v6(struct interface *iface, struct blob_attr *data
 
 	setsockopt(remote_fd.fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &iface->ifindex, sizeof(iface->ifindex));
 
-	if (sendto(remote_fd.fd, data, blob_pad_len(data), 0, (const struct sockaddr *)&groupSock, sizeof(groupSock)) < 0)
+	if (sendto(remote_fd.fd, data, len, 0, (const struct sockaddr *)&groupSock, sizeof(groupSock)) < 0)
 		return -errno;
 	return 0;
 }
@@ -671,17 +678,16 @@ struct update_context {
 	int error;
 };
 
-static int interface_emit_msg(struct blob_attr *data, void *priv)
+static int interface_emit_payload(struct update_context *ctx, void *data, size_t len)
 {
-	struct update_context *ctx = priv;
 	struct interface *iface = ctx->iface;
 	unsigned int i;
 	int ret;
 
 	if (config.ipv6)
-		return interface_send_msg_v6(iface, data);
+		return interface_send_msg_v6(iface, data, len);
 	if (!hybrid_enabled())
-		return interface_send_v4(iface, INADDR_BROADCAST, data, blob_pad_len(data));
+		return interface_send_v4(iface, INADDR_BROADCAST, data, len);
 
 	/* A single send error must not suppress later chunks for other peers. */
 	for (i = 0; i < ARRAY_SIZE(iface->peers); i++) {
@@ -689,11 +695,33 @@ static int interface_emit_msg(struct blob_attr *data, void *priv)
 
 		if (p->expires <= current_time)
 			continue;
-		ret = interface_send_v4(iface, p->addr, data, blob_pad_len(data));
+		ret = interface_send_v4(iface, p->addr, data, len);
 		if (ret && !ctx->error)
 			ctx->error = ret;
 	}
 	return 0;
+}
+
+static int interface_emit_msg(struct blob_attr *data, void *priv)
+{
+	return interface_emit_payload(priv, data, blob_pad_len(data));
+}
+
+static int interface_send_update(struct update_context *ctx, struct blob_attr *data,
+				 size_t limit)
+{
+	unsigned char encoded[USTEER_REMOTE_MAX_PAYLOAD];
+	size_t len;
+
+	/* One attempt per interface, before splitting and before peer fan-out.
+	 * A failed or unhelpful attempt leaves the original update untouched.
+	 */
+	if (config.remote_zstd) {
+		len = usteer_zstd_encode(data, blob_pad_len(data), encoded, limit);
+		if (len)
+			return interface_emit_payload(ctx, encoded, len);
+	}
+	return usteer_message_send(data, limit, interface_emit_msg, ctx);
 }
 
 static void interface_send_msg(struct interface *iface, struct blob_attr *data)
@@ -720,7 +748,7 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 	}
 	limit = usteer_message_payload_limit(ifr.ifr_mtu > 0 ? ifr.ifr_mtu : 0,
 					    config.ipv6);
-	ret = usteer_message_send(data, limit, interface_emit_msg, &ctx);
+	ret = interface_send_update(&ctx, data, limit);
 	if (ret > 0)
 		MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
 		    ret, interface_name(iface), limit);

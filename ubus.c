@@ -26,6 +26,7 @@
 
 #include "usteer.h"
 #include "node.h"
+#include "remote-zstd.h"
 #include "event.h"
 
 static struct blob_buf b;
@@ -124,6 +125,26 @@ usteer_ubus_get_client_info(struct ubus_context *ctx, struct ubus_object *obj,
 	return 0;
 }
 
+static void config_set_remote_compression(struct blob_attr *data)
+{
+	/* set_config already reset the defaults. An omitted update_config
+	 * field must leave the active mode unchanged. */
+	if (!data)
+		return;
+
+	config.remote_zstd = !strcmp(blobmsg_get_string(data), "zstd");
+	if (config.remote_zstd && !usteer_zstd_available()) {
+		MSG(FATAL, "libzstd unavailable, sending uncompressed updates\n");
+		config.remote_zstd = false;
+	}
+}
+
+static void config_get_remote_compression(struct blob_buf *buf)
+{
+	blobmsg_add_string(buf, "remote_compression", config.remote_zstd ? "zstd" : "none");
+	blobmsg_add_u8(buf, "remote_zstd_available", usteer_zstd_available());
+}
+
 enum cfg_type {
 	CFG_BOOL,
 	CFG_I32,
@@ -149,6 +170,7 @@ struct cfg_item {
 	_cfg(BOOL, syslog), \
 	_cfg(U32, debug_level), \
 	_cfg(BOOL, ipv6), \
+	_cfg(STRING_CB, remote_compression), \
 	_cfg(BOOL, hybrid_ipv4), \
 	_cfg(BOOL, local_mode), \
 	_cfg(U32, sta_block_timeout), \
@@ -260,10 +282,17 @@ usteer_ubus_set_config(struct ubus_context *ctx, struct ubus_object *obj,
 	struct blob_attr *tb[__CFG_MAX];
 	int i;
 
+	blobmsg_parse(config_policy, __CFG_MAX, tb, blob_data(msg), blob_len(msg));
+	if (tb[CFG_remote_compression]) {
+		const char *mode = blobmsg_get_string(tb[CFG_remote_compression]);
+
+		if (strcmp(mode, "none") && strcmp(mode, "zstd"))
+			return UBUS_STATUS_INVALID_ARGUMENT;
+	}
+
 	if (!strcmp(method, "set_config"))
 		usteer_init_defaults();
 
-	blobmsg_parse(config_policy, __CFG_MAX, tb, blob_data(msg), blob_len(msg));
 	for (i = 0; i < __CFG_MAX; i++) {
 		switch(config_data[i].type) {
 		case CFG_BOOL:

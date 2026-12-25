@@ -52,3 +52,30 @@ wireless interfaces. A wired backhaul and learned bridge forwarding entries
 are assumed. Wireless backhaul and unknown unicast flooding can change
 the outcome. Set the option to zero and reload the service to return to
 broadcast transport.
+
+## Optional zstd compression
+
+The default transmit mode is `none`. To send compressed updates, set
+`option remote_compression 'zstd'` in the Usteer section. The same string
+option is available through ubus. Check `ubus call usteer get_config` on
+**every receiver** before enabling any sender. Each receiver needs the
+updated daemon and `remote_zstd_available` set to true. Discovery has no
+codec negotiation. Older receivers will miss compressed updates.
+
+The daemon loads `libzstd.so.1` on first use and caches the result for its
+lifetime. If unavailable, a request to send zstd logs a warning and the
+effective mode remains `none`. With the library present, the receiver
+accepts both formats in either transmit mode. A partial `update_config`
+preserves the current mode when the field is omitted. A full `set_config`
+resets it to `none` when omitted.
+
+For each interface the sender tries level 1 once on the complete update
+before splitting or sending copies to peers. A smaller result that fits
+the interface payload budget (at most 1,200 bytes) is sent as a single
+standard zstd frame. Each frame carries its decoded size, at most 64 KiB.
+All other updates use the existing plain MTU-bounded sender. Discovery
+stays at eight bytes. No stream state or reassembly is required.
+
+Release packaging has a separate source pin and init script. A release
+using this feature must pass the string option through and provide
+libzstd on all participants.
