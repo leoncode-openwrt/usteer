@@ -20,7 +20,7 @@ static ssize_t mock_sendto(int fd, const void *data, size_t len, int flags,
 struct usteer_config config;
 uint64_t current_time;
 static unsigned int mtu_queries, sends, errors;
-static bool fail_mtu;
+static bool fail_mtu, fail_send;
 static unsigned char expected_frame[USTEER_REMOTE_MAX_PAYLOAD];
 static size_t expected_size;
 static unsigned int mtu = 1500;
@@ -34,6 +34,7 @@ void usteer_update_time(void)
 
 void debug_msg(int level, const char *func, int line, const char *format, ...)
 {
+	assert(level == MSG_FATAL);
 	errors++;
 }
 
@@ -96,6 +97,10 @@ static ssize_t mock_sendmsg(int fd, const struct msghdr *msg, int flags)
 	assert(fd == 0 && msg->msg_iovlen == 1);
 	assert(dest->sin_port == htons(APMGR_PORT) && dest->sin_family == AF_INET);
 	sends++;
+	if (fail_send) {
+		errno = ENETUNREACH;
+		return -1;
+	}
 	if (config.hybrid_ipv4) {
 		assert(pkt->ipi_ifindex == 7 && cmsg->cmsg_type == IP_PKTINFO);
 		if (addr == INADDR_BROADCAST) {
@@ -196,19 +201,19 @@ static void test_hybrid(struct interface *iface)
 	hello(iface, 0, 6);
 	assert(!interface_parse_msg(iface, &msg, &bad, sizeof(bad), htonl(lan + 1)));
 	assert(!interface_parse_msg(iface, &msg, &bad, 2, htonl(lan + 1)));
-	interface_send_msg(iface, buf.head);
+	make_update();
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == 1);
 
 	/* A legacy broadcast with a node is eligible. A unicast is not. */
-	make_update();
 	assert(interface_parse_msg(iface, &msg, buf.head, blob_pad_len(buf.head), 0));
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == 1);
 	hello(iface, lan + 1, 2);
 	hello(iface, lan + 1, 2);
 	assert(interface_parse_msg(iface, &msg, buf.head, blob_pad_len(buf.head), htonl(lan + 2)));
 	fail_dest = 2;
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(errors == 1 && deliveries[2] == 2 && deliveries[3] == 2 && sends == 5);
 	fail_dest = 0;
 
@@ -216,34 +221,114 @@ static void test_hybrid(struct interface *iface)
 	hello(iface, lan + 3, 2); /* same ID, new address */
 	hello(iface, lan + 3, 4); /* restarted at that address */
 	current_time++;
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == 7 && deliveries[4] == 2);
 	current_time += PEER_LIFETIME;
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == 7);
 	for (i = 1; i < 50; i++)
 		hello(iface, lan + i, 100 + i);
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == 7 + 2 * ARRAY_SIZE(iface->peers));
 	before = sends;
 	lan += 256;
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == before);
 	config.ipv6 = true;
 	interface_announce(iface);
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == before && ipv6_sends == 2);
 	config.ipv6 = false;
 	config.local_mode = true;
 	interface_announce(iface);
-	interface_send_msg(iface, buf.head);
+	interface_send_msg(iface, buf.head, true);
 	assert(sends == before && errors == 1);
+}
+
+static void make_partial_update(unsigned int oversized)
+{
+	void *nodes, *node;
+	unsigned int i;
+
+	blob_buf_init(&buf, 0);
+	blob_put_int32(&buf, APMSG_ID, 1);
+	blob_put_int32(&buf, APMSG_SEQ, 3);
+	nodes = blob_nest_start(&buf, APMSG_NODES);
+	for (i = 0; i < oversized; i++) {
+		node = blob_nest_start(&buf, 0);
+		blob_put(&buf, APMSG_NODE_NODE_INFO, (char[1400]){}, 1400);
+		blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
+		blob_nest_end(&buf, node);
+	}
+	node = blob_nest_start(&buf, 0);
+	blob_put_string(&buf, APMSG_NODE_NAME, "test");
+	blob_put_string(&buf, APMSG_NODE_SSID, "test");
+	blob_put(&buf, APMSG_NODE_BSSID, "123456", 6);
+	blob_put_int32(&buf, APMSG_NODE_FREQ, 2412);
+	blob_put_int32(&buf, APMSG_NODE_N_ASSOC, 0);
+	blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
+	blob_nest_end(&buf, node);
+	blob_nest_end(&buf, nodes);
+}
+
+static void test_skip_warnings(void)
+{
+	struct interface a = {}, b = {};
+
+	a.node.avl.key = "test0";
+	b.node.avl.key = "test1";
+	remote_fd.fd = 0;
+	fail_mtu = false;
+	sends = errors = 0;
+	make_partial_update(1);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 1);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 1 && sends == 2);
+	interface_send_msg(&b, buf.head, true);
+	assert(errors == 2);
+
+	/* A station update or a failed MTU query cannot establish recovery. */
+	make_partial_update(0);
+	interface_send_msg(&a, buf.head, false);
+	fail_mtu = true;
+	interface_send_msg(&a, buf.head, true);
+	fail_mtu = false;
+	assert(errors == 3);
+	make_partial_update(1);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 3);
+
+	make_partial_update(2);
+	interface_send_msg(&a, buf.head, true);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 4);
+	make_partial_update(0);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 4);
+	make_partial_update(2);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 5 && sends == 9);
+	make_partial_update(1);
+	interface_send_msg(&a, buf.head, true);
+	interface_send_msg(&b, buf.head, true);
+	assert(errors == 6 && sends == 11);
+
+	/* Send failures remain visible and do not clear a previous warning. */
+	make_partial_update(0);
+	fail_send = true;
+	interface_send_msg(&a, buf.head, true);
+	interface_send_msg(&a, buf.head, true);
+	fail_send = false;
+	assert(errors == 8);
+	make_partial_update(1);
+	interface_send_msg(&a, buf.head, true);
+	assert(errors == 8 && sends == 14);
 }
 
 static void test_partial_update(void)
 {
 	struct interface iface = { .ifindex = 7 };
-	void *nodes, *node;
 
 	iface.node.avl.key = "test0";
 	remote_fd.fd = 0;
@@ -256,30 +341,24 @@ static void test_partial_update(void)
 	hello(&iface, lan + 1, 101);
 	hello(&iface, lan + 2, 102);
 
-	blob_buf_init(&buf, 0);
-	blob_put_int32(&buf, APMSG_ID, local_id);
-	blob_put_int32(&buf, APMSG_SEQ, 3);
-	nodes = blob_nest_start(&buf, APMSG_NODES);
-	node = blob_nest_start(&buf, 0);
-	blob_put(&buf, APMSG_NODE_NODE_INFO, (char[1400]){}, 1400);
-	blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
-	blob_nest_end(&buf, node);
-	node = blob_nest_start(&buf, 0);
-	blob_put_string(&buf, APMSG_NODE_NAME, "test");
-	blob_put_string(&buf, APMSG_NODE_SSID, "test");
-	blob_put(&buf, APMSG_NODE_BSSID, "123456", 6);
-	blob_put_int32(&buf, APMSG_NODE_FREQ, 2412);
-	blob_put_int32(&buf, APMSG_NODE_N_ASSOC, 0);
-	blob_put(&buf, APMSG_NODE_STATIONS, NULL, 0);
-	blob_nest_end(&buf, node);
-	blob_nest_end(&buf, nodes);
+	make_partial_update(1);
 
 	/* Report both the skipped node and a unicast failure, and keep sending. */
 	sends = errors = 0;
 	fail_dest = 2;
 	deliveries[2] = deliveries[3] = 0;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(errors == 2 && sends == 2 && deliveries[2] == 1 && deliveries[3] == 1);
+	/* Repeated skips are quiet, but each failed delivery is still logged. */
+	interface_send_msg(&iface, buf.head, true);
+	assert(errors == 3 && sends == 4 && deliveries[3] == 2);
+	make_partial_update(0);
+	interface_send_msg(&iface, buf.head, true);
+	assert(errors == 4);
+	fail_dest = 0;
+	make_partial_update(1);
+	interface_send_msg(&iface, buf.head, true);
+	assert(errors == 4 && sends == 8);
 }
 
 static void test_zstd_limit(void)
@@ -322,22 +401,23 @@ static void test_zstd(void)
 	expected_size = usteer_zstd_encode(buf.head, raw, expected_frame, sizeof(expected_frame));
 	if (!usteer_zstd_available()) {
 		assert(!expected_size);
-		interface_send_msg(&iface, buf.head);
+		interface_send_msg(&iface, buf.head, true);
 		assert(sends == 17 && !errors);
 		puts("remote-socket: libzstd unavailable, verified plain fallback");
 		return;
 	}
 
 	assert(expected_size && expected_size < sizeof(expected_frame));
+	iface.skipped_nodes = 1;
 	fail_dest = 2;
-	interface_send_msg(&iface, buf.head);
-	assert(sends == 9 && errors == 1);
+	interface_send_msg(&iface, buf.head, true);
+	assert(sends == 9 && errors == 1 && iface.skipped_nodes == 1);
 	fail_dest = 0;
 	config.hybrid_ipv4 = false;
-	interface_send_msg(&iface, buf.head);
-	assert(sends == 10);
+	interface_send_msg(&iface, buf.head, true);
+	assert(sends == 10 && !iface.skipped_nodes);
 	config.ipv6 = true;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(ipv6_sends == 1);
 
 	/* An upgraded receiver can decode before its own sender is enabled. */
@@ -362,7 +442,7 @@ static void test_zstd(void)
 	mtu = 228;
 	assert(expected_size > usteer_message_payload_limit(mtu, false));
 	expected_size = 0;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(sends > 1 && errors == 1);
 	mtu = 1500;
 	puts("remote-socket: zstd round trip and fan-out passed");
@@ -395,22 +475,23 @@ int main(void)
 	blob_put_int32(&buf, APMSG_SEQ, 1);
 	blob_put(&buf, APMSG_NODES, NULL, 0);
 	assert(remote_fd.fd == -1 && !remote_fd.registered);
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(!mtu_queries && !sends && !errors);
 	/* Descriptor zero remains usable after a receive error removes the watch. */
 	remote_fd.fd = 0;
 	remote_fd.registered = true;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(mtu_queries == 1 && sends == 1 && !errors);
 	remote_fd.registered = false;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(mtu_queries == 2 && sends == 2 && !errors);
 	fail_mtu = true;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(mtu_queries == 3 && sends == 2 && errors == 1);
 	remote_fd.fd = -1;
-	interface_send_msg(&iface, buf.head);
+	interface_send_msg(&iface, buf.head, true);
 	assert(mtu_queries == 3 && sends == 2 && errors == 1);
+	test_skip_warnings();
 	test_hybrid(&iface);
 	test_partial_update();
 	test_zstd();

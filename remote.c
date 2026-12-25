@@ -64,6 +64,7 @@ struct peer {
 struct interface {
 	struct vlist_node node;
 	int ifindex;
+	int skipped_nodes;
 	in_addr_t local, mask;
 	struct peer peers[32];
 };
@@ -724,7 +725,7 @@ static int interface_send_update(struct update_context *ctx, struct blob_attr *d
 	return usteer_message_send(data, limit, interface_emit_msg, ctx);
 }
 
-static void interface_send_msg(struct interface *iface, struct blob_attr *data)
+static void interface_send_msg(struct interface *iface, struct blob_attr *data, bool full_update)
 {
 	struct update_context ctx = { .iface = iface };
 	struct ifreq ifr = {};
@@ -749,9 +750,14 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 	limit = usteer_message_payload_limit(ifr.ifr_mtu > 0 ? ifr.ifr_mtu : 0,
 					    config.ipv6);
 	ret = interface_send_update(&ctx, data, limit);
-	if (ret > 0)
-		MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
-		    ret, interface_name(iface), limit);
+
+	/* A single-station update says nothing about other skipped nodes. */
+	if (full_update && ret >= 0 && (ret || !ctx.error)) {
+		if (ret && ret != iface->skipped_nodes)
+			MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
+			    ret, interface_name(iface), limit);
+		iface->skipped_nodes = ret;
+	}
 	if (ret >= 0)
 		ret = ctx.error;
 	if (ret < 0)
@@ -845,14 +851,14 @@ usteer_update_init(void)
 }
 
 static void
-usteer_update_send(void *c)
+usteer_update_send(void *c, bool full_update)
 {
 	struct interface *iface;
 
 	blob_nest_end(&buf, c);
 
 	vlist_for_each_element(&interfaces, iface, node)
-		interface_send_msg(iface, buf.head);
+		interface_send_msg(iface, buf.head, full_update);
 }
 
 void
@@ -860,7 +866,7 @@ usteer_send_sta_update(struct sta_info *si)
 {
 	void *c = usteer_update_init();
 	usteer_send_node(si->node, si);
-	usteer_update_send(c);
+	usteer_update_send(c, false);
 }
 
 static void
@@ -878,7 +884,7 @@ usteer_send_update_timer(struct uloop_timeout *t)
 		for_each_local_node(node)
 			usteer_send_node(node, NULL);
 
-		usteer_update_send(c);
+		usteer_update_send(c, true);
 	}
 	usteer_check_timeout();
 }
