@@ -129,7 +129,9 @@ static void test_hybrid(struct interface *iface)
 	local_id = 1;
 	current_time = 100;
 	iface->ifindex = 7;
-	remote_fd.registered = true;
+	remote_fd.fd = 0;
+	/* A receive error has removed the watch but left the socket open. */
+	remote_fd.registered = false;
 	fail_mtu = false;
 	sends = errors = 0;
 	hello(iface, lan + 1, 2);
@@ -232,19 +234,20 @@ int main(void)
 	assert(remote_fd.fd == -1 && !remote_fd.registered);
 	interface_send_msg(&iface, buf.head);
 	assert(!mtu_queries && !sends && !errors);
-	/* Descriptor zero is valid after registration, but not before it. */
+	/* Descriptor zero remains usable after a receive error removes the watch. */
 	remote_fd.fd = 0;
-	interface_send_msg(&iface, buf.head);
-	assert(!mtu_queries && !sends && !errors);
 	remote_fd.registered = true;
 	interface_send_msg(&iface, buf.head);
 	assert(mtu_queries == 1 && sends == 1 && !errors);
-	fail_mtu = true;
-	interface_send_msg(&iface, buf.head);
-	assert(mtu_queries == 2 && sends == 1 && errors == 1);
 	remote_fd.registered = false;
 	interface_send_msg(&iface, buf.head);
-	assert(mtu_queries == 2 && sends == 1 && errors == 1);
+	assert(mtu_queries == 2 && sends == 2 && !errors);
+	fail_mtu = true;
+	interface_send_msg(&iface, buf.head);
+	assert(mtu_queries == 3 && sends == 2 && errors == 1);
+	remote_fd.fd = -1;
+	interface_send_msg(&iface, buf.head);
+	assert(mtu_queries == 3 && sends == 2 && errors == 1);
 	test_hybrid(&iface);
 	blob_buf_free(&buf);
 	puts("remote-socket: all tests passed");

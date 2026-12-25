@@ -647,7 +647,7 @@ static void interface_announce(struct interface *iface)
 	struct discovery hello = { htonl(DISCOVERY_MAGIC), htonl(local_id) };
 	int ret;
 
-	if (!hybrid_enabled() || !remote_fd.registered || !interface_refresh_lan(iface))
+	if (!hybrid_enabled() || remote_fd.fd < 0 || !interface_refresh_lan(iface))
 		return;
 
 	ret = interface_send_v4(iface, INADDR_BROADCAST, &hello, sizeof(hello));
@@ -704,7 +704,7 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data)
 	int ret;
 
 	/* Node notifications can arrive before the remote socket is ready. */
-	if (!remote_fd.registered || config.local_mode)
+	if (remote_fd.fd < 0 || config.local_mode)
 		return;
 
 	if (hybrid_enabled()) {
