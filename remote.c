@@ -64,7 +64,7 @@ struct peer {
 struct interface {
 	struct vlist_node node;
 	int ifindex;
-	int skipped_nodes;
+	int size_warning; /* skipped count, or -EMSGSIZE if nothing fit */
 	in_addr_t local, mask;
 	struct peer peers[32];
 };
@@ -676,6 +676,7 @@ static void discovery_tick(struct uloop_timeout *t)
 
 struct update_context {
 	struct interface *iface;
+	bool emitted;
 	int error;
 };
 
@@ -685,6 +686,7 @@ static int interface_emit_payload(struct update_context *ctx, void *data, size_t
 	unsigned int i;
 	int ret;
 
+	ctx->emitted = true;
 	if (config.ipv6)
 		return interface_send_msg_v6(iface, data, len);
 	if (!hybrid_enabled())
@@ -751,12 +753,16 @@ static void interface_send_msg(struct interface *iface, struct blob_attr *data, 
 					    config.ipv6);
 	ret = interface_send_update(&ctx, data, limit);
 
-	/* A single-station update says nothing about other skipped nodes. */
-	if (full_update && ret >= 0 && (ret || !ctx.error)) {
-		if (ret && ret != iface->skipped_nodes)
+	/* The socket can also return EMSGSIZE. Only suppress local size errors. */
+	if (ret == -EMSGSIZE && !ctx.emitted) {
+		if (iface->size_warning == ret || (!full_update && iface->size_warning))
+			return;
+		iface->size_warning = ret;
+	} else if (full_update && ret >= 0 && (ret || !ctx.error)) {
+		if (ret && ret != iface->size_warning)
 			MSG(FATAL, "Skipped %d oversized node(s) on %s (payload limit %zu)\n",
 			    ret, interface_name(iface), limit);
-		iface->skipped_nodes = ret;
+		iface->size_warning = ret;
 	}
 	if (ret >= 0)
 		ret = ctx.error;
