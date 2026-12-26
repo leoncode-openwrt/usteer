@@ -280,6 +280,7 @@ usteer_ubus_set_config(struct ubus_context *ctx, struct ubus_object *obj,
 		      struct blob_attr *msg)
 {
 	struct blob_attr *tb[__CFG_MAX];
+	bool reset = !strcmp(method, "set_config");
 	int i;
 
 	blobmsg_parse(config_policy, __CFG_MAX, tb, blob_data(msg), blob_len(msg));
@@ -290,7 +291,7 @@ usteer_ubus_set_config(struct ubus_context *ctx, struct ubus_object *obj,
 			return UBUS_STATUS_INVALID_ARGUMENT;
 	}
 
-	if (!strcmp(method, "set_config"))
+	if (reset)
 		usteer_init_defaults();
 
 	for (i = 0; i < __CFG_MAX; i++) {
@@ -310,7 +311,8 @@ usteer_ubus_set_config(struct ubus_context *ctx, struct ubus_object *obj,
 			break;
 		case CFG_ARRAY_CB:
 		case CFG_STRING_CB:
-			config_data[i].ptr.CB.set(tb[i]);
+			if (reset || tb[i])
+				config_data[i].ptr.CB.set(tb[i]);
 			break;
 		}
 	}
